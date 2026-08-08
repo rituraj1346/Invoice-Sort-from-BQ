@@ -1,0 +1,432 @@
+/************************************************************
+ * Resumable Voucher Extractor — chunked (4000 rows per chunk)
+ *
+ * - Resumes automatically using Extract_Checkpoint sheet.
+ * - For each dept: processes BILL in chunks, then ACC in chunks.
+ * - For each chunk: finds matching VOU rows by scanning VOU in batches
+ *   (doesn't load entire VOU at once).
+ * - LED loaded once per department.
+ *
+ * Column mappings (as you gave):
+ * BILL: A=guid, B=ledger, D=amount
+ * ACC:  A=guid, B=ledger, C=amount
+ * VOU:  A=guid, B=date, C=voucher_type, E=reference_no
+ * LED:  B=ledger, I=opening, J=closing
+ *
+ * Output columns:
+ * ["guid","ledger","voucher_type","date","reference_number","amount","opening_balance","closing_balance","department"]
+ *
+ ************************************************************/
+
+/**********************
+ * CONFIG
+ **********************/
+const CHUNK_SIZE = 4000;         // You chose 4000
+const VOU_SCAN_BATCH = 5000;     // rows to read per scan pass when searching VOU (keeps memory small)
+const CHECKPOINT_SHEET = "Extract_Checkpoint";
+
+/**********************
+ * MENU
+ **********************/
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("📌 Voucher Extract")
+    .addItem("➡ Extract Debit Note", "runDebitNote")
+    .addItem("➡ Extract Credit Note", "runCreditNote")
+    .addItem("➡ Extract Purchase", "runPurchase")
+    .addItem("➡ Extract Tax Invoice", "runTaxInvoice")
+    .addItem("➡ CheckPoint", "setupCheckpoint")
+    .addToUi();
+}
+
+function runDebitNote()  { resumableExtract("Debit Note"); }
+function runCreditNote() { resumableExtract("Credit Note"); }
+function runPurchase()   { resumableExtract("Purchase"); }
+function runTaxInvoice() { resumableExtract("Tax Invoice"); }
+
+/**********************
+ * FILE SETS — EDIT IDs IF NEEDED
+ **********************/
+function getFileSets() {
+  return [
+    {
+      bill: "1rMkFLxW3I3hhgsn509GVHQqfcbuuC2CMKcVeEn-gfQg",
+      acc:  "18eLTaDH8_G7sFaFon70pqS8LqB-ChR2PRVIbC-1o4Ac",
+      vou:  "1BtnjSlTouMgaCjzFV1NW6iLPis7sDto7zwtbe5XMZfE",
+      led:  "19LFo4Pvlbqfa702zd5c_zOn2nPYtU_uZaPMVVgQd6JE"
+    },
+    {
+      bill: "1_auEEEF3FVGlzXp6hEkDWzlwKiFH_oj8OIxjFHAfJIU",
+      acc:  "1HYK87XyFbI4RD-qKXp7vb0dG6oiSJngQYwy5kQ2gZR0",
+      vou:  "1rBt-8tmSjGL3AX3qxjqt3qDvavul9R-9XIIj9yXq-Ow",
+      led:  "1K_rJWxBHndcUkUA9Fu2xRBdaZbzT5RnOC2PWryjXprU"
+    },
+    {
+      bill: "13ixBGVOuPc75KuN0dJtaLZMTQxkGCr_arNUMMxxcLQ8",
+      acc:  "1xBkGxiFFeMB38X-_ab0xhmlLR9V46Z53_bNHJETI7U0",
+      vou:  "1H_uWWcN0IS64a5Diyz1DnmoOugOE_zyY4tMYKU0brRI",
+      led:  "1gI3FjYDjFQQ2udFiD0PnMxPkidXLj0Eps2dpWgFCMRo"
+    },
+    {
+      bill: "1RkgpG7HoTEVGd320FoKOfShuYOBQ2Mc5_qnr5ZibsIs",
+      acc:  "1dN5nWfmJ1U-XwxqUtqKevwObFxaOQs5n0btCxZQdkUc",
+      vou:  "1vhGoJdZHoj5SuWdi3EsrSBIGUK3bjUk8pfTSGPhDkKQ",
+      led:  "1kNsq0vaKj0GzuOq42dwb2m5W6QpS43hHyqf21Kgo7fo"
+    },
+    {
+      bill: "1yTSKvkcIHPNW1h_vc8umH0T9dP3PCdEjeXTV22qsad4",
+      acc:  "1jXPVjGORaoQERIlfxrd3QWA6zxBlzh_FoT-9T6tJwk0",
+      vou:  "1VsJg5NCiv_4y4TNBVM2R5hgCjh2h4J1fOKeKVTGuQ5g",
+      led:  "14xYef_FPkGBeoZVofPD6FoRsIUP970ZTYgzyubYsCVY"
+    }
+  ];
+}
+
+/**********************
+ * SETUP: create checkpoint sheet if missing
+ **********************/
+function setupCheckpoint() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(CHECKPOINT_SHEET);
+  if (!sh) sh = ss.insertSheet(CHECKPOINT_SHEET);
+  sh.clear();
+  // header
+  sh.getRange(1,1,1,5).setValues([["deptIndex","phase","billRow","accRow","outLastRow"]]);
+  // initial: deptIndex 0 (first dept), phase = "bill", billRow = 2 (header at row1), accRow = 2, outLastRow = 1 (header written when first run)
+  sh.getRange(2,1,1,5).setValues([[0,"bill",2,2,1]]);
+  SpreadsheetApp.getUi().alert("Checkpoint sheet created (or reset). Now run the extractor.");
+}
+
+/**********************
+ * Read checkpoint
+ **********************/
+function readCheckpoint() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(CHECKPOINT_SHEET);
+  if (!sh) {
+    throw new Error("Checkpoint sheet missing. Run setupCheckpoint() first.");
+  }
+  const vals = sh.getRange(2,1,1,5).getValues()[0];
+  return {
+    deptIndex: Number(vals[0]),
+    phase: vals[1],
+    billRow: Number(vals[2]),
+    accRow: Number(vals[3]),
+    outLastRow: Number(vals[4])
+  };
+}
+
+/**********************
+ * Write checkpoint
+ **********************/
+function writeCheckpoint(cp) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName(CHECKPOINT_SHEET);
+  sh.getRange(2,1,1,5).setValues([[cp.deptIndex, cp.phase, cp.billRow, cp.accRow, cp.outLastRow]]);
+}
+
+/**********************
+ * MAIN resumable extractor
+ **********************/
+function resumableExtract(voucherFilter) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const FILE_SETS = getFileSets();
+  const totalDepts = FILE_SETS.length;
+
+  // Ensure checkpoint exists
+  let cp;
+  try {
+    cp = readCheckpoint();
+  } catch (e) {
+    setupCheckpoint();
+    cp = readCheckpoint();
+  }
+
+  // Ensure output sheet header exists for this voucherFilter
+  const outputSheetName = voucherFilter.replace(/[^a-zA-Z0-9]/g, "_") + "_Data";
+  let outSheet = ss.getSheetByName(outputSheetName);
+  if (!outSheet) {
+    outSheet = ss.insertSheet(outputSheetName);
+    outSheet.clear();
+    outSheet.getRange(1,1,1,9).setValues([["guid","ledger","voucher_type","date","reference_number","amount","opening_balance","closing_balance","department"]]);
+    cp.outLastRow = 1;
+    writeCheckpoint(cp);
+  }
+
+  // Start from saved department index
+  for (let deptIndex = cp.deptIndex; deptIndex < totalDepts; deptIndex++) {
+
+    // If user resumed after a previous dept, preserve cp.phase/billRow/accRow for this dept
+    if (deptIndex !== cp.deptIndex) {
+      cp.phase = "bill"; cp.billRow = 2; cp.accRow = 2;
+      cp.deptIndex = deptIndex;
+      writeCheckpoint(cp);
+    }
+
+    const files = FILE_SETS[deptIndex];
+    const billFileId = files.bill;
+    const accFileId  = files.acc;
+    const vouFileId  = files.vou;
+    const ledFileId  = files.led;
+    const deptLabel  = "dept_" + (deptIndex + 1);
+
+    // Load LED fully (usually small)
+    const ledSheet = safeOpenSheet(ledFileId, "Extract 1");
+    const ledMap = {}; // ledger (lowercase trimmed) -> {opening,closing}
+    if (ledSheet) {
+      const ledLastRow = ledSheet.getLastRow();
+      if (ledLastRow >= 2) {
+        const ledData = ledSheet.getRange(2,1,ledLastRow-1, ledSheet.getLastColumn()).getDisplayValues();
+        for (let r=0; r<ledData.length; r++) {
+          const row = ledData[r];
+          const ledgerName = (row[1] || "").toString().trim().toLowerCase(); // col B
+          if (!ledgerName) continue;
+          ledMap[ledgerName] = { opening: row[8] || "", closing: row[9] || "" }; // col I (idx8), col J (idx9)
+        }
+      }
+    }
+
+    // ---------- PHASE: BILL ----------
+    if (cp.phase === "bill") {
+      const billSheet = safeOpenSheet(billFileId, "Extract 1");
+      if (billSheet) {
+        const billLastRow = billSheet.getLastRow();
+        while (cp.billRow <= billLastRow) {
+          // compute chunk
+          const rowsToRead = Math.min(CHUNK_SIZE, billLastRow - cp.billRow + 1);
+          if (rowsToRead <= 0) break;
+          const billData = billSheet.getRange(cp.billRow, 1, rowsToRead, billSheet.getLastColumn()).getDisplayValues();
+
+          // collect GUIDs to lookup in VOU
+          const guidList = [];
+          const billRowsByGuid = {}; // guid -> array of bill rows (in case duplicates)
+          for (let i=0;i<billData.length;i++) {
+            const row = billData[i];
+            const guid = (row[0] || "").toString();
+            if (!guid) continue;
+            guidList.push(guid);
+            billRowsByGuid[guid] = billRowsByGuid[guid] || [];
+            billRowsByGuid[guid].push(row);
+          }
+
+          // fetch VOU info for these GUIDs by scanning VOU in batches
+          const vouMap = fetchVouMapForGuids(vouFileId, "Extract 1", guidList);
+
+          // build output rows for this chunk
+          const chunkOutput = [];
+          for (let g of Object.keys(billRowsByGuid)) {
+            const rowsForGuid = billRowsByGuid[g];
+            for (let r of rowsForGuid) {
+              const guid = g;
+              const ledger = r[1] || "";               // BILL col B
+              const amountFromBill = r[3] || "";       // BILL col D (index 3)
+              const v = vouMap[guid] || {};
+              const voucherType = (v.type || "").toString();
+
+              if (!isTypeMatch(voucherType, voucherFilter)) continue;
+
+              const opening = ledMap[ledger.toString().trim().toLowerCase()]?.opening || "";
+              const closing = ledMap[ledger.toString().trim().toLowerCase()]?.closing || "";
+
+              chunkOutput.push([
+                guid,
+                ledger,
+                voucherType,
+                v.date || "",
+                v.ref || "",
+                amountFromBill,
+                opening,
+                closing,
+                deptLabel
+              ]);
+            }
+          }
+
+          // append chunkOutput to output sheet in one write
+          if (chunkOutput.length > 0) {
+            outSheet.getRange(cp.outLastRow+1, 1, chunkOutput.length, chunkOutput[0].length).setValues(chunkOutput);
+            cp.outLastRow += chunkOutput.length;
+          }
+
+          // advance checkpoint
+          cp.billRow += rowsToRead;
+          writeCheckpoint(cp);
+
+          // finish if script near execution limit? We rely on chunk size to keep it safe.
+          // Continue loop until bill done or script stops (if stops, resume next run).
+        } // end bill while
+      } // end if billSheet
+
+      // When bills done for this dept, switch to acc phase
+      cp.phase = "acc";
+      cp.accRow = cp.accRow || 2;
+      writeCheckpoint(cp);
+    } // end bill phase
+
+    // ---------- PHASE: ACC ----------
+    if (cp.phase === "acc") {
+      const accSheet = safeOpenSheet(accFileId, "Extract 1");
+      if (accSheet) {
+        const accLastRow = accSheet.getLastRow();
+        while (cp.accRow <= accLastRow) {
+          const rowsToRead = Math.min(CHUNK_SIZE, accLastRow - cp.accRow + 1);
+          if (rowsToRead <= 0) break;
+          const accData = accSheet.getRange(cp.accRow, 1, rowsToRead, accSheet.getLastColumn()).getDisplayValues();
+
+          // collect GUIDs to lookup in VOU
+          const guidList = [];
+          const accRowsByGuid = {};
+          for (let i=0;i<accData.length;i++) {
+            const row = accData[i];
+            const guid = (row[0] || "").toString();
+            if (!guid) continue;
+            guidList.push(guid);
+            accRowsByGuid[guid] = accRowsByGuid[guid] || [];
+            accRowsByGuid[guid].push(row);
+          }
+
+          // fetch VOU info for these GUIDs by scanning VOU in batches
+          const vouMap = fetchVouMapForGuids(vouFileId, "Extract 1", guidList);
+
+          // build output rows for this chunk
+          const chunkOutput = [];
+          for (let g of Object.keys(accRowsByGuid)) {
+            const rowsForGuid = accRowsByGuid[g];
+            for (let r of rowsForGuid) {
+              const guid = g;
+              const ledger = r[1] || "";         // ACC col B
+              const amountFromAcc = r[2] || "";  // ACC col C (index 2)
+              const v = vouMap[guid] || {};
+              const voucherType = (v.type || "").toString();
+
+              if (!isTypeMatch(voucherType, voucherFilter)) continue;
+
+              const opening = ledMap[ledger.toString().trim().toLowerCase()]?.opening || "";
+              const closing = ledMap[ledger.toString().trim().toLowerCase()]?.closing || "";
+
+              chunkOutput.push([
+                guid,
+                ledger,
+                voucherType,
+                v.date || "",
+                v.ref || "",
+                amountFromAcc,
+                opening,
+                closing,
+                deptLabel
+              ]);
+            }
+          }
+
+          // append chunkOutput to output sheet in one write
+          if (chunkOutput.length > 0) {
+            outSheet.getRange(cp.outLastRow+1, 1, chunkOutput.length, chunkOutput[0].length).setValues(chunkOutput);
+            cp.outLastRow += chunkOutput.length;
+          }
+
+          // advance checkpoint
+          cp.accRow += rowsToRead;
+          writeCheckpoint(cp);
+        } // end acc while
+      } // end if accSheet
+
+      // When acc done for this dept, move to next dept
+      cp.phase = "bill";
+      cp.billRow = 2;
+      cp.accRow = 2;
+      cp.deptIndex = deptIndex + 1;
+      writeCheckpoint(cp);
+    } // end acc phase
+
+    // proceed to next dept (loop continues)
+  } // end for each dept
+
+  // All done — reset checkpoint and show message
+  cp.deptIndex = getFileSets().length;
+  cp.phase = "done";
+  writeCheckpoint(cp);
+  SpreadsheetApp.getUi().alert("✔ Extraction complete for '" + voucherFilter + "'. Output sheet: " + outputSheetName);
+}
+
+/**********************
+ * Safe open sheet helper — returns sheet object or null
+ **********************/
+function safeOpenSheet(fileId, sheetName) {
+  try {
+    const ss = SpreadsheetApp.openById(fileId);
+    const sh = ss.getSheetByName(sheetName);
+    return sh || null;
+  } catch (e) {
+    Logger.log("safeOpenSheet error for fileId " + fileId + ": " + e);
+    return null;
+  }
+}
+
+/**********************
+ * Fetch VOU info for a list of GUIDs by scanning VOU in batches
+ * - fileId: VOU spreadsheet id
+ * - sheetName: the sheet (Extract 1)
+ * - guidList: array of guid strings to search for
+ *
+ * Return: map guid -> {date, type, ref}
+ *
+ * This function reads VOU in batches of VOU_SCAN_BATCH rows looking
+ * for matches so we never load the whole VOU into memory.
+ **********************/
+function fetchVouMapForGuids(vouFileId, sheetName, guidList) {
+  const result = {};
+  if (!guidList || guidList.length === 0) return result;
+
+  // convert guidList to a set for fast lookup
+  const guidSet = {};
+  for (let i=0;i<guidList.length;i++) guidSet[guidList[i]] = true;
+
+  const sh = safeOpenSheet(vouFileId, sheetName);
+  if (!sh) return result;
+
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return result;
+
+  const lastCol = sh.getLastColumn();
+
+  // Scan VOU in batches
+  let row = 2;
+  while (row <= lastRow) {
+    const batchSize = Math.min(VOU_SCAN_BATCH, lastRow - row + 1);
+    const batch = sh.getRange(row, 1, batchSize, lastCol).getDisplayValues();
+
+    for (let i=0;i<batch.length;i++) {
+      const r = batch[i];
+      const guid = (r[0] || "").toString();
+      if (!guid) continue;
+      if (guidSet[guid]) {
+        // capture date (col B = index1), type (col C = index2), ref (col E = index4)
+        result[guid] = {
+          date: r[1] || "",
+          type: r[2] || "",
+          ref:  r[4] || ""
+        };
+        // Optional small optimization: remove from guidSet so we stop checking later
+        delete guidSet[guid];
+      }
+    }
+
+    // If all GUIDs found, break early
+    if (Object.keys(guidSet).length === 0) break;
+
+    row += batchSize;
+  }
+
+  return result;
+}
+
+/**********************
+ * Voucher type match (same as your original)
+ **********************/
+function isTypeMatch(vType, filter) {
+  if (!vType) return false;
+  vType = vType.toString().toLowerCase();
+  filter = filter.toString().toLowerCase();
+  if (filter === "tax invoice") return vType.startsWith("tax invoice");
+  return vType === filter;
+}
